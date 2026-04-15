@@ -1,0 +1,109 @@
+version: "3.9"
+
+services:
+  meta-db:
+    image: postgres:16-alpine
+    container_name: pg-ops-meta-db
+    environment:
+      POSTGRES_USER: ops_admin
+      POSTGRES_PASSWORD: changeme
+      POSTGRES_DB: pg_ops_meta
+    ports:
+      - "5440:5432"
+    volumes:
+      - meta_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ops_admin -d pg_ops_meta"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: pg-ops-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: pg-ops-backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://ops_admin:changeme@meta-db:5432/pg_ops_meta
+      REDIS_URL: redis://redis:6379/0
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    depends_on:
+      meta-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: pg-ops-worker
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://ops_admin:changeme@meta-db:5432/pg_ops_meta
+      REDIS_URL: redis://redis:6379/0
+    command: celery -A app.worker.celery_app worker --loglevel=info
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  beat:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: pg-ops-beat
+    env_file:
+      - ../backend/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://ops_admin:changeme@meta-db:5432/pg_ops_meta
+      REDIS_URL: redis://redis:6379/0
+    command: celery -A app.worker.celery_app beat --loglevel=info
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  frontend:
+    image: node:20-alpine
+    container_name: pg-ops-frontend
+    working_dir: /app
+    volumes:
+      - ../frontend:/app
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000/api/v1
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  meta_db_data:
+  redis_data:
